@@ -22,7 +22,7 @@ A beautiful, feature-rich calculator app built with Flutter featuring a stunning
 
 ### 2. **Top Bar / Mode Toggle**
 - **Mode Selector** - Horizontal pill with animated sliding indicator
-  - Tabs: Calculator, Converter, Tip Calculator, BMI
+  - Tabs: Calculator, Convert, Tip, BMI
   - Animated slider with accent color
   - Horizontal scrolling for full text visibility
 - **History Button** - Clock icon, toggles history overlay
@@ -52,7 +52,7 @@ A beautiful, feature-rich calculator app built with Flutter featuring a stunning
   - **Operators** (+, -, ×, ÷) - Accent-colored text
   - **Functions** (√, %, ⌫) - Medium glass
   - **Clear (AC)** - Light glass
-  - **Equals (=)** - Orange accent with glow shadow
+  - **Equals (=)** - Selected accent with glow shadow
 - **Haptic Feedback** - Light/medium impact based on button type
 - **Press Animation** - Scale down with shadow change
 
@@ -171,13 +171,28 @@ A beautiful, feature-rich calculator app built with Flutter featuring a stunning
 
 ---
 
+## Translucent background
+
+Settings → App Color → **Translucent background** adds a panel-opacity
+slider (0–100%, true 0 with no floor) and a backdrop-blur slider
+(0–40 sigma). On Android, opacity 0% shows your real phone wallpaper
+through the app; blur uses Android 12+ window blur-behind where the
+device supports it. On web and other platforms a simulated gradient
+backdrop is shown instead, and the settings copy says so. Opacity and
+blur choices persist across restarts.
+
+## Web preview
+
+Pushes to `main` deploy a web preview to GitHub Pages:
+https://adeyemidaniel3366-crypto.github.io/METIC/
+(One-time setup: repository Settings → Pages → Source: GitHub Actions.)
+
 ## Build Information
 
-- **Framework**: Flutter 3.x
-- **Language**: Dart 3.x
-- **Platform**: Android (APK), iOS, Web, Desktop
-- **APK Size**: ~49.4 MB (release)
-- **Min SDK**: 21 (Android 5.0+)
+- **Framework**: Flutter (Dart SDK `^3.10.7`)
+- **Platform**: Android, iOS, Web, Desktop
+- **Android SDK levels**: Flutter defaults (not pinned in the project)
+- **Currency rates** in the converter are static approximations, not live rates.
 
 ---
 
@@ -201,4 +216,5 @@ flutter build web
 
 ## License
 
-MIT License - Feel free to use and modify.
+No license file is included yet; all rights reserved by the author
+until one is added.

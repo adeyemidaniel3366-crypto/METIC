@@ -259,7 +259,7 @@ class TranslucentBackdrop extends StatelessWidget {
     );
     return Stack(
       children: [
-        if (kIsWeb)
+        if (kIsWeb || defaultTargetPlatform != TargetPlatform.android)
           Positioned.fill(
             child: DecoratedBox(
               decoration: BoxDecoration(
@@ -382,58 +382,33 @@ class NumberFormatter {
     required NumberFormatOption option,
     required int maxSignificantDigits,
   }) {
-    final isNegative = value < 0;
-    final absVal = value.abs();
-    
-    // Calculate exponent
-    final exponent = (math.log(absVal) / math.ln10).floor();
-    final mantissa = absVal / math.pow(10, exponent);
-    
-    // Format mantissa with significant digits
-    String mantissaStr = mantissa.toStringAsFixed(maxSignificantDigits - 1)
+    final raw = value.toStringAsExponential(maxSignificantDigits - 1);
+    final parts = raw.split('e');
+    var mantissa = parts[0]
         .replaceAll(RegExp(r'0+$'), '')
         .replaceAll(RegExp(r'\.$'), '');
-    
-    // Apply grouping to mantissa integer part
-    final parts = mantissaStr.split('.');
-    String integerPart = parts[0];
-    String decimalPart = parts.length > 1 ? parts[1] : '';
-    
-    if (option.groupSeparator.isNotEmpty && integerPart.length > 3) {
-      final buffer = StringBuffer();
-      for (int i = 0; i < integerPart.length; i++) {
-        final posFromRight = integerPart.length - i;
-        if (i > 0 && posFromRight % 3 == 0) {
-          buffer.write(option.groupSeparator);
-        }
-        buffer.write(integerPart[i]);
-      }
-      integerPart = buffer.toString();
+    if (option.decimalSeparator != '.') {
+      mantissa = mantissa.replaceAll('.', option.decimalSeparator);
     }
-    
-    final result = StringBuffer();
-    if (isNegative) result.write('-');
-    result.write(integerPart);
-    if (decimalPart.isNotEmpty) {
-      result.write(option.decimalSeparator);
-      result.write(decimalPart);
-    }
-    result.write('e');
-    if (exponent >= 0) result.write('+');
-    result.write(exponent.toString());
-    
-    return result.toString();
+    final exponent = int.parse(parts[1]);
+    return '${mantissa}e${exponent >= 0 ? '+' : ''}$exponent';
   }
 
   /// Strip formatting separators from a string to get a parseable number
   static double parse(String formatted, NumberFormatOption option) {
-    String cleaned = formatted
-        .replaceAll(option.groupSeparator, '')
-          .replaceAll(option.decimalSeparator, '.')
-          .replaceAll(',', '.') // Handle both comma and dot as decimal separator for robustness
-          .replaceAll(' ', ''); // Handle space as group separator
-      return double.tryParse(cleaned) ?? 0.0;
+    var cleaned = formatted.trim();
+    if (cleaned == '∞') return double.infinity;
+    if (cleaned == '-∞') return double.negativeInfinity;
+    if (cleaned == 'NaN' || cleaned == 'Error') return double.nan;
+    if (option.groupSeparator.isNotEmpty) {
+      cleaned = cleaned.replaceAll(option.groupSeparator, '');
     }
+    if (option.decimalSeparator != '.') {
+      cleaned = cleaned.replaceAll(option.decimalSeparator, '.');
+    }
+    cleaned = cleaned.replaceAll(' ', '');
+    return double.tryParse(cleaned) ?? 0.0;
+  }
 }
 
 /// History entry with expression, raw result, formatted result, and timestamp
@@ -454,7 +429,7 @@ class HistoryEntry {
   String toJson() {
     return jsonEncode({
       'e': expression,
-      'r': result,
+      'r': result.isFinite ? result : result.toString(),
       'f': formattedResult,
       't': timestamp.millisecondsSinceEpoch,
     });
@@ -470,6 +445,8 @@ class HistoryEntry {
         final res = (data['r'] is num)
             ? (data['r'] as num).toDouble()
             : double.tryParse(data['r']?.toString() ?? '0') ?? 0.0;
+        // double.tryParse handles 'Infinity'/'-Infinity'/'NaN' strings
+        // written for non-finite results (jsonEncode rejects them raw).
         final formatted = data['f']?.toString() ?? '';
         final timeMs = (data['t'] is num)
             ? (data['t'] as num).toInt()
@@ -543,7 +520,7 @@ class HistoryManager {
     );
 
     final current = List<HistoryEntry>.from(entries.value);
-    if (current.length >= maxEntries) {
+    while (current.length >= maxEntries) {
       current.removeAt(0);
     }
     current.add(entry);
@@ -841,6 +818,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
   String _operand = '';
   double _num1 = 0;
   bool _justEvaluated = false;
+  bool _waitingForOperand = false;
 
   // ── Feature 1: History ──
   List<HistoryEntry> get _history => HistoryManager.entries.value;
@@ -985,7 +963,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
     final fullscreen = prefs.getBool('fullscreen') ?? true;
     if (!mounted) return;
     setState(() {
-      if (formatIndex < NumberFormatOption.values.length) {
+      if (formatIndex >= 0 && formatIndex < NumberFormatOption.values.length) {
         _numberFormat = NumberFormatOption.values[formatIndex];
       }
       _isFullscreen = fullscreen;
@@ -1070,12 +1048,19 @@ class _CalculatorScreenState extends State<CalculatorScreen>
         break;
     }
 
-    return result % 1 == 0
-        ? result.toInt().toString()
-        : result
-              .toStringAsFixed(4)
-              .replaceAll(RegExp(r'0+$'), '')
-              .replaceAll(RegExp(r'\.$'), '');
+    if (!result.isFinite) return 'Error';
+    if (result == 0) return '0';
+    final absResult = result.abs();
+    if (absResult >= 1e15 || absResult < 1e-4) {
+      return result
+          .toStringAsExponential(6)
+          .replaceAll(RegExp(r'0+e'), 'e')
+          .replaceAll('.e', 'e');
+    }
+    return result
+        .toStringAsFixed(6)
+        .replaceAll(RegExp(r'0+$'), '')
+        .replaceAll(RegExp(r'\.$'), '');
   }
 
   double _convertTemperature(double val, String from, String to) {
@@ -1121,6 +1106,10 @@ class _CalculatorScreenState extends State<CalculatorScreen>
     setState(() {
       if (btn == 'AC') {
         _converterInput = '0';
+      } else if (btn == '±') {
+        _converterInput = _converterInput.startsWith('-')
+            ? _converterInput.substring(1)
+            : '-$_converterInput';
       } else if (btn == '⇄') {
         final temp = _fromUnitIndex;
         _fromUnitIndex = _toUnitIndex;
@@ -1141,7 +1130,10 @@ class _CalculatorScreenState extends State<CalculatorScreen>
           }
         } else {
           // Number or decimal
-          if (_converterInput == '0' && btn != '.') {
+          if (_converterInput.replaceAll(RegExp(r'[^0-9]'), '').length >= 15 &&
+              btn != '.') {
+            // Cap input length.
+          } else if (_converterInput == '0' && btn != '.') {
             _converterInput = btn;
           } else if (btn == '.' && _converterInput.contains('.')) {
             // ignore
@@ -1151,6 +1143,56 @@ class _CalculatorScreenState extends State<CalculatorScreen>
         }
       });
     }
+
+  double _evaluateBinary(double a, String op, double b) {
+    switch (op) {
+      case '+':
+        return a + b;
+      case '-':
+        return a - b;
+      case '×':
+        return a * b;
+      case '÷':
+        return b != 0 ? a / b : double.nan;
+      case 'xʸ':
+        return math.pow(a, b).toDouble();
+      case 'ʸ√x':
+        if (b == 0) return double.nan;
+        if (a < 0) {
+          final isOddIntegerRoot =
+              b == b.roundToDouble() && b.toInt().isOdd;
+          return isOddIntegerRoot
+              ? -math.pow(-a, 1 / b).toDouble()
+              : double.nan;
+        }
+        return math.pow(a, 1 / b).toDouble();
+      case 'nPr':
+        return (a == a.roundToDouble() && b == b.roundToDouble())
+            ? _nPr(a.toInt(), b.toInt())
+            : double.nan;
+      case 'nCr':
+        return (a == a.roundToDouble() && b == b.roundToDouble())
+            ? _nCr(a.toInt(), b.toInt())
+            : double.nan;
+      case 'mod':
+        return b != 0 ? a % b : double.nan;
+      default:
+        return b;
+    }
+  }
+
+  void _showResult(double result, String expression, {bool save = true}) {
+    _expressionText = expression;
+    if (result.isFinite) {
+      _displayText = NumberFormatter.format(result, option: _numberFormat);
+      if (save) _addToHistory(expression, result);
+    } else {
+      _displayText = 'Error';
+    }
+    _operand = '';
+    _waitingForOperand = false;
+    _justEvaluated = true;
+  }
 
   // ────────────────────────────────────────────────
       // Calculator button press
@@ -1177,10 +1219,26 @@ class _CalculatorScreenState extends State<CalculatorScreen>
             // ── Two-argument functions (need second operand) ──
             final twoArgFunctions = ['xʸ', 'ʸ√x', 'nPr', 'nCr', 'mod'];
             if (twoArgFunctions.contains(btn)) {
-              _num1 = NumberFormatter.parse(_displayText, _numberFormat);
+              if (_displayText == 'Error') return;
+              if (_operand.isNotEmpty && !_waitingForOperand) {
+                final pending = _evaluateBinary(
+                  _num1,
+                  _operand,
+                  NumberFormatter.parse(_displayText, _numberFormat),
+                );
+                if (!pending.isFinite) {
+                  _showResult(pending, _expressionText, save: false);
+                  return;
+                }
+                _num1 = pending;
+              } else if (_operand.isEmpty) {
+                _num1 = NumberFormatter.parse(_displayText, _numberFormat);
+              }
               _operand = btn;
-              _expressionText = '$btn($_displayText)';
+              _expressionText =
+                  '${NumberFormatter.format(_num1, option: _numberFormat)} $btn';
               _displayText = '0';
+              _waitingForOperand = true;
               _justEvaluated = false;
               return;
             }
@@ -1190,61 +1248,73 @@ class _CalculatorScreenState extends State<CalculatorScreen>
               _expressionText = '';
               _num1 = 0;
               _operand = '';
+              _waitingForOperand = false;
               _justEvaluated = false;
             } else if (btn == '+' || btn == '-' || btn == '×' || btn == '÷') {
-              // Parse the display text (which may be formatted) to get the raw number
-              _num1 = NumberFormatter.parse(_displayText, _numberFormat);
+              if (_displayText == 'Error') return;
+              if (_operand.isNotEmpty && !_waitingForOperand) {
+                // Chaining: 2 + 3 + 4 evaluates 2 + 3 first.
+                final pending = _evaluateBinary(
+                  _num1,
+                  _operand,
+                  NumberFormatter.parse(_displayText, _numberFormat),
+                );
+                if (!pending.isFinite) {
+                  _showResult(pending, _expressionText, save: false);
+                  return;
+                }
+                _num1 = pending;
+              } else if (_operand.isEmpty) {
+                _num1 = NumberFormatter.parse(_displayText, _numberFormat);
+              }
+              // If waiting for an operand, this just replaces the operator.
               _operand = btn;
-              _expressionText = '$_displayText $btn';
+              _expressionText =
+                  '${NumberFormatter.format(_num1, option: _numberFormat)} $btn';
               _displayText = '0';
+              _waitingForOperand = true;
               _justEvaluated = false;
             } else if (btn == '=') {
+              if (_operand.isEmpty || _displayText == 'Error') return;
               final num2 = NumberFormatter.parse(_displayText, _numberFormat);
-              double result = 0;
-              if (_operand == '+') result = _num1 + num2;
-              if (_operand == '-') result = _num1 - num2;
-              if (_operand == '×') result = _num1 * num2;
-              if (_operand == '÷') result = num2 != 0 ? _num1 / num2 : 0;
-              // Two-argument scientific functions
-              if (_operand == 'xʸ') result = math.pow(_num1, num2).toDouble();
-              if (_operand == 'ʸ√x') result = num2 != 0 ? math.pow(_num1, 1 / num2).toDouble() : double.infinity;
-              if (_operand == 'nPr') result = _nPr(_num1.toInt(), num2.toInt());
-              if (_operand == 'nCr') result = _nCr(_num1.toInt(), num2.toInt());
-              if (_operand == 'mod') result = num2 != 0 ? _num1 % num2 : double.nan;
-              _expressionText = '$_expressionText $_displayText =';
-              _displayText = NumberFormatter.format(result, option: _numberFormat);
-              // Save to history
-              _addToHistory(_expressionText, result);
-              _operand = '';
-              _justEvaluated = true;
+              final result = _evaluateBinary(_num1, _operand, num2);
+              _showResult(result, '$_expressionText $_displayText =');
             } else if (btn == '+/-') {
+              if (_displayText == 'Error') return;
+              _waitingForOperand = false;
               final val = NumberFormatter.parse(_displayText, _numberFormat);
               final result = val * -1;
               _displayText = NumberFormatter.format(result, option: _numberFormat);
             } else if (btn == '⌫') {
               // Backspace: delete last character of current input (handles formatted numbers)
               _displayText = _removeLastDigit(_displayText);
+              _waitingForOperand = false;
               _justEvaluated = false;
             } else {
+                  _waitingForOperand = false;
                   // Number or decimal - with live formatting
                   if (_justEvaluated) {
                     _displayText = btn == '.' ? '0${_numberFormat.decimalSeparator}' : btn;
                     _justEvaluated = false;
                   } else if (_displayText == '0' && btn != '.') {
                     _displayText = btn;
-                  } else if (btn == '.' && (_displayText.contains(_numberFormat.decimalSeparator) || _displayText.contains('.'))) {
+                  } else if (btn == '.' &&
+                      _stripFormatting(_displayText).contains('.')) {
                     // ignore second decimal separator
                   } else {
-                    // Add digit/separator and apply live formatting
                     final rawInput = _stripFormatting(_displayText);
-                    final newRawInput = rawInput + (btn == '.' ? _numberFormat.decimalSeparator : btn);
-                    _displayText = _formatInputLive(newRawInput);
+                    final digits = rawInput.replaceAll(RegExp(r'[^0-9]'), '');
+                    if (btn != '.' && digits.length >= 16) return;
+                    // Canonical raw input always uses '.'; localisation
+                    // happens only in _formatInputLive.
+                    _displayText = _formatInputLive(rawInput + btn);
                   }
                 }
       });
     }
 
   void _handleScientific(String fn) {
+      if (_displayText == 'Error' && fn != 'AC') return;
       final val = NumberFormatter.parse(_displayText, _numberFormat);
       double result;
 
@@ -1252,15 +1322,23 @@ class _CalculatorScreenState extends State<CalculatorScreen>
       switch (fn) {
         case 'π':
           _displayText = NumberFormatter.format(math.pi, option: _numberFormat);
+          _justEvaluated = true;
+          _waitingForOperand = false;
           return;
         case 'e':
           _displayText = NumberFormatter.format(math.e, option: _numberFormat);
+          _justEvaluated = true;
+          _waitingForOperand = false;
           return;
         case 'φ': // Golden ratio
           _displayText = NumberFormatter.format((1 + math.sqrt(5)) / 2, option: _numberFormat);
+          _justEvaluated = true;
+          _waitingForOperand = false;
           return;
         case 'τ': // Tau = 2π
           _displayText = NumberFormatter.format(2 * math.pi, option: _numberFormat);
+          _justEvaluated = true;
+          _waitingForOperand = false;
           return;
       }
 
@@ -1363,14 +1441,23 @@ class _CalculatorScreenState extends State<CalculatorScreen>
           result = math.exp(val).toDouble();
           break;
         case '%':
-          result = val / 100;
+          // 200 + 10% means 200 + 20; 200 × 10% means 200 × 0.1.
+          result = (_operand == '+' || _operand == '-')
+              ? _num1 * val / 100
+              : val / 100;
           break;
         default:
           return; // Unknown function
       }
 
-      _expressionText = '$fn($val)';
-      _displayText = NumberFormatter.format(result, option: _numberFormat);
+      if (_operand.isEmpty) _expressionText = '$fn($val)';
+      _displayText = result.isFinite
+          ? NumberFormatter.format(result, option: _numberFormat)
+          : 'Error';
+      _waitingForOperand = false;
+      // Next digit starts a fresh entry instead of appending to the result;
+      // an operator still uses the result as its first operand.
+      _justEvaluated = _operand.isEmpty;
     }
 
     double _factorial(int n) {
@@ -1383,20 +1470,22 @@ class _CalculatorScreenState extends State<CalculatorScreen>
     }
 
     double _nPr(int n, int r) {
-      if (r > n || n < 0 || r < 0) return double.nan;
+      if (r > n || n < 0 || r < 0 || n > 10000) return double.nan;
       double result = 1;
       for (int i = 0; i < r; i++) {
         result *= (n - i);
+        if (!result.isFinite) return result;
       }
       return result;
     }
 
     double _nCr(int n, int r) {
-      if (r > n || n < 0 || r < 0) return double.nan;
+      if (r > n || n < 0 || r < 0 || n > 10000) return double.nan;
       if (r > n - r) r = n - r;
       double result = 1;
       for (int i = 1; i <= r; i++) {
         result = result * (n - r + i) / i;
+        if (!result.isFinite) return result;
       }
       return result;
     }
@@ -1405,6 +1494,8 @@ class _CalculatorScreenState extends State<CalculatorScreen>
     double _sinh(double x) => (math.exp(x) - math.exp(-x)) / 2;
     double _cosh(double x) => (math.exp(x) + math.exp(-x)) / 2;
     double _tanh(double x) {
+      if (x > 20) return 1;
+      if (x < -20) return -1;
       final e2x = math.exp(2 * x);
       return (e2x - 1) / (e2x + 1);
     }
@@ -1415,9 +1506,14 @@ class _CalculatorScreenState extends State<CalculatorScreen>
   
         /// Strip all formatting (group separators, custom decimal separator) from input
         String _stripFormatting(String input) {
-          return input
-              .replaceAll(_numberFormat.groupSeparator, '')
-              .replaceAll(_numberFormat.decimalSeparator, '.');
+          var raw = input;
+          if (_numberFormat.decimalSeparator != '.') {
+            raw = raw.replaceAll(_numberFormat.decimalSeparator, '\u0001');
+          }
+          if (_numberFormat.groupSeparator.isNotEmpty) {
+            raw = raw.replaceAll(_numberFormat.groupSeparator, '');
+          }
+          return raw.replaceAll('\u0001', '.');
         }
 
         /// Format input in real-time as user types (adds group separators)
@@ -1521,14 +1617,22 @@ class _CalculatorScreenState extends State<CalculatorScreen>
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final isCompact = constraints.maxHeight < 680;
-            final availableButtonWidth =
-                (constraints.maxWidth - 40 - 30) / 4;
-            final btnSize = math.min(
-              isCompact ? 58.0 : 70.0,
-              availableButtonWidth,
+            final contentWidth = math.min(constraints.maxWidth, 560.0);
+            final availableButtonWidth = (contentWidth - 40 - 30) / 4;
+            final reservedHeight = _isScientific ? 300.0 : 220.0;
+            final availableButtonHeight =
+                (constraints.maxHeight - reservedHeight - 48) / 5;
+            final btnSize = math.max(
+              36.0,
+              math.min(
+                70.0,
+                math.min(availableButtonWidth, availableButtonHeight),
+              ),
             );
-            return Padding(
+            return Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: Padding(
               padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
               child: Column(
                 children: [
@@ -1562,6 +1666,8 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                   ),
                 ],
               ),
+                ),
+              ),
             );
           },
         ),
@@ -1582,7 +1688,9 @@ class _CalculatorScreenState extends State<CalculatorScreen>
 
   Widget _buildCenteredCardLayout({required bool isMobile}) {
     return Center(
-      child: SingleChildScrollView(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: SingleChildScrollView(
         child: Padding(
           padding: const EdgeInsets.symmetric(
             horizontal: 20.0,
@@ -1642,6 +1750,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
               ),
             ),
           ),
+        ),
         ),
       ),
     );
@@ -1845,6 +1954,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                     children: [
                       _glassIconButton(
                         icon: Icons.history_rounded,
+                        label: 'History',
                         onTap: () => setState(() => _showHistory = !_showHistory),
                         isActive: _showHistory,
                       ),
@@ -1856,6 +1966,9 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                               : Icons.unfold_more_rounded,
                           onTap: () => setState(() => _isScientific = !_isScientific),
                           isActive: _isScientific,
+                          label: _isScientific
+                              ? 'Hide scientific functions'
+                              : 'Show scientific functions',
                         ),
                       ),
                     ],
@@ -1868,6 +1981,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
             padding: const EdgeInsets.only(left: 6),
             child: _glassIconButton(
               icon: Icons.settings_rounded,
+              label: 'Settings',
               onTap: _showSettings,
             ),
           ),
@@ -1880,16 +1994,20 @@ class _CalculatorScreenState extends State<CalculatorScreen>
     required IconData icon,
     required VoidCallback onTap,
     bool isActive = false,
+    String? label,
   }) {
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
       onTap: () {
         HapticFeedback.lightImpact();
         onTap();
       },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
-        width: 40,
-        height: 40,
+        width: 48,
+        height: 48,
         decoration: BoxDecoration(
           color: isActive
               ? _fg.withValues(alpha: 0.22)
@@ -1900,6 +2018,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
           ),
         ),
         child: Icon(icon, color: _fg.withValues(alpha: 0.7), size: 20),
+      ),
       ),
     );
   }
@@ -2309,7 +2428,9 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                               decoration: BoxDecoration(
                                 gradient: LinearGradient(
                                   colors: [
-                                    _theme.background,
+                                    _theme.translucent
+                                        ? Colors.transparent
+                                        : _theme.background,
                                     _theme.background.withValues(alpha: 0),
                                   ],
                                   stops: const [0.0, 1.0],
@@ -2330,7 +2451,9 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                                 gradient: LinearGradient(
                                   colors: [
                                     _theme.background.withValues(alpha: 0),
-                                    _theme.background,
+                                    _theme.translucent
+                                        ? Colors.transparent
+                                        : _theme.background,
                                   ],
                                   stops: const [0.0, 1.0],
                                 ),
@@ -2672,7 +2795,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
         ['7', '8', '9', '⌫'],
         ['4', '5', '6', 'AC'],
         ['1', '2', '3', '.'],
-        ['0', '00', '.', '⌫'],  // Match calculator layout: 4 columns
+        ['0', '00', '±', '⌫'],
       ];
 
       return Column(
@@ -2686,7 +2809,7 @@ class _CalculatorScreenState extends State<CalculatorScreen>
                 final idx = e.key;
                 final btn = e.value;
                 BtnType type = BtnType.number;
-                if (btn == '⌫') type = BtnType.function;
+                if (btn == '⌫' || btn == '±') type = BtnType.function;
                 if (btn == 'AC') type = BtnType.clear;
                 if (btn == '00') type = BtnType.number;
                 return Expanded(
@@ -3434,7 +3557,10 @@ class _ScientificCapsuleButtonState extends State<_ScientificCapsuleButton> {
             ? 52.0
             : 68.0;
 
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      label: widget.label,
+      child: GestureDetector(
       onTapDown: (_) => setState(() => _isPressed = true),
       onTapUp: (_) {
         setState(() => _isPressed = false);
@@ -3509,6 +3635,7 @@ class _ScientificCapsuleButtonState extends State<_ScientificCapsuleButton> {
             maxLines: 1,
           ),
         ),
+      ),
       ),
     );
   }
@@ -3656,7 +3783,10 @@ class _GlassButtonState extends State<_GlassButton> {
     final radius = BorderRadius.circular(widget.size / 2);
     final compact = MediaQuery.sizeOf(context).shortestSide < 600;
 
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      label: widget.text,
+      child: GestureDetector(
       onTapDown: (_) {
         setState(() => _pressed = true);
         // ── Haptic Feedback ──
@@ -3699,6 +3829,7 @@ class _GlassButtonState extends State<_GlassButton> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -4006,8 +4137,10 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                               AppThemeController.setBackdropBlur(v),
                         ),
                         Text(
-                          kIsWeb
-                              ? 'Web preview: simulated backdrop. On Android, opacity 0% shows your real wallpaper; blur frosts it.'
+                          (kIsWeb ||
+                                  defaultTargetPlatform !=
+                                      TargetPlatform.android)
+                              ? 'Simulated backdrop on this platform. On Android, opacity 0% shows your real wallpaper; blur frosts it where supported.'
                               : 'Opacity 0% shows your wallpaper with no panel fill. Blur frosts what is behind the panels.',
                           style: TextStyle(
                             color: fg.withValues(alpha: 0.4),
