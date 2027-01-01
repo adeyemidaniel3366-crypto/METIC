@@ -1,11 +1,11 @@
 {
-    "name": "daniel",
-    "short_name": "daniel",
+    "name": "LOGIC \u2014 Acrylic Calculator",
+    "short_name": "LOGIC",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#101114",
+    "theme_color": "#101114",
+    "description": "Acrylic calculator with scientific, converter, tip and BMI tools and a translucent wallpaper background.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
