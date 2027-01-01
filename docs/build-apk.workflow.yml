@@ -1,0 +1,87 @@
+# Build the METIC release APK in CI and attach it to the GitHub Release.
+#
+# Activation: copy this file to .github/workflows/build-apk.yml on main
+# (the Muse GitHub App cannot create workflow files itself), then run it
+# from Actions -> "Build APK release" -> Run workflow with tag v1.1.0.
+# After that it also runs automatically whenever a release is published.
+#
+# Signing caveat: android/app/build.gradle.kts currently signs the release
+# build type with the debug keys, so the APK is installable by sideloading
+# but is not Play Store ready, and updates must keep the same signing key
+# until a real release keystore is configured.
+
+name: Build APK release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach the APK to"
+        required: true
+        default: "v1.1.0"
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Validate tag
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag '$TAG' does not look like a version tag (expected e.g. v1.1.0)"
+            exit 1
+          fi
+          echo "Building METIC $TAG"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+      - run: flutter build apk --release
+
+      - name: Rename APK
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk "METIC-${TAG}.apk"
+          ls -lh "METIC-${TAG}.apk"
+          sha256sum "METIC-${TAG}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: METIC-${{ env.TAG }}-apk
+          path: METIC-${{ env.TAG }}.apk
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::No GitHub Release found for tag $TAG; create the release first, then re-run this workflow"
+            exit 1
+          fi
+          gh release upload "$TAG" "METIC-${TAG}.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Attached METIC-${TAG}.apk to release $TAG"
