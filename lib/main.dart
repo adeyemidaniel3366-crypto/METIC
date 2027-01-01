@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -35,7 +36,25 @@ class AppTheme {
   final Color accent;
   final Color background;
 
-  const AppTheme({required this.accent, required this.background});
+  /// Translucent background mode: frosted panels over the phone wallpaper.
+  /// [panelOpacity] reaches true 0 (no fill — wallpaper shows through) and
+  /// [backdropBlur] is the independent frosted-glass blur sigma.
+  final bool translucent;
+  final double panelOpacity; // 0.0–1.0, 0 = wallpaper shows through
+  final double backdropBlur; // sigma 0–40
+
+  const AppTheme({
+    required this.accent,
+    required this.background,
+    this.translucent = false,
+    this.panelOpacity = 0.72,
+    this.backdropBlur = 18,
+  });
+
+  /// Scaffold fill: transparent in translucent mode so the wallpaper can
+  /// show through; the chosen background colour otherwise.
+  Color get scaffoldBackground =>
+      translucent ? Colors.transparent : background;
 
   static const Color oledBlack = Color(0xFF000000);
   static const Color pureWhite = Color(0xFFFFFFFF);
@@ -75,19 +94,38 @@ class AppTheme {
   /// True when the background is (nearly) colorless – pure OLED/white/gray.
   bool get isMonochrome => HSVColor.fromColor(background).saturation < 0.12;
 
-  AppTheme copyWith({Color? accent, Color? background}) => AppTheme(
+  AppTheme copyWith({
+    Color? accent,
+    Color? background,
+    bool? translucent,
+    double? panelOpacity,
+    double? backdropBlur,
+  }) =>
+      AppTheme(
         accent: accent ?? this.accent,
         background: background ?? this.background,
+        translucent: translucent ?? this.translucent,
+        // Lower bound is 0.0 on purpose: opacity 0 must mean no fill.
+        panelOpacity: (panelOpacity?.isFinite ?? false)
+            ? panelOpacity!.clamp(0.0, 1.0)
+            : this.panelOpacity,
+        backdropBlur: (backdropBlur?.isFinite ?? false)
+            ? backdropBlur!.clamp(0, 40)
+            : this.backdropBlur,
       );
 
   @override
   bool operator ==(Object other) =>
       other is AppTheme &&
       other.accent.toARGB32() == accent.toARGB32() &&
-      other.background.toARGB32() == background.toARGB32();
+      other.background.toARGB32() == background.toARGB32() &&
+      other.translucent == translucent &&
+      other.panelOpacity == panelOpacity &&
+      other.backdropBlur == backdropBlur;
 
   @override
-  int get hashCode => Object.hash(accent.toARGB32(), background.toARGB32());
+  int get hashCode => Object.hash(accent.toARGB32(), background.toARGB32(),
+      translucent, panelOpacity, backdropBlur);
 }
 
 /// Global notifier so any widget can react to theme changes instantly.
@@ -97,6 +135,9 @@ final ValueNotifier<AppTheme> appTheme = ValueNotifier(AppTheme.defaults);
 class AppThemeController {
   static const _accentKey = 'accent_color';
   static const _backgroundKey = 'background_color';
+  static const _translucentKey = 'translucent_mode';
+  static const _panelOpacityKey = 'panel_opacity';
+  static const _backdropBlurKey = 'backdrop_blur';
   static const _customColorsKey = 'custom_colors';
 
   /// User-created colors shown in the swatch rows.
@@ -107,10 +148,18 @@ class AppThemeController {
       final prefs = await SharedPreferences.getInstance();
       final accent = prefs.getInt(_accentKey);
       final bg = prefs.getInt(_backgroundKey);
+      double numOr(Object? v, double fallback) =>
+          v is num && v.isFinite ? v.toDouble() : fallback;
       appTheme.value = AppTheme(
         accent: accent != null ? Color(accent) : AppTheme.defaults.accent,
         background: bg != null ? Color(bg) : AppTheme.defaults.background,
+        translucent: prefs.getBool(_translucentKey) ?? false,
+        panelOpacity: numOr(prefs.getDouble(_panelOpacityKey), 0.72)
+            .clamp(0.0, 1.0),
+        backdropBlur:
+            numOr(prefs.getDouble(_backdropBlurKey), 18).clamp(0, 40),
       );
+      TranslucentWindow.apply(appTheme.value);
       customColors.value = (prefs.getStringList(_customColorsKey) ?? [])
           .map((s) => int.tryParse(s))
           .whereType<int>()
@@ -123,10 +172,23 @@ class AppThemeController {
 
   static Future<void> setTheme(AppTheme theme) async {
     appTheme.value = theme;
+    TranslucentWindow.apply(theme);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_accentKey, theme.accent.toARGB32());
     await prefs.setInt(_backgroundKey, theme.background.toARGB32());
+    await prefs.setBool(_translucentKey, theme.translucent);
+    await prefs.setDouble(_panelOpacityKey, theme.panelOpacity);
+    await prefs.setDouble(_backdropBlurKey, theme.backdropBlur);
   }
+
+  static Future<void> setTranslucent(bool v) =>
+      setTheme(appTheme.value.copyWith(translucent: v));
+
+  static Future<void> setPanelOpacity(double v) =>
+      setTheme(appTheme.value.copyWith(panelOpacity: v));
+
+  static Future<void> setBackdropBlur(double v) =>
+      setTheme(appTheme.value.copyWith(backdropBlur: v));
 
   static Future<void> setAccent(Color c) =>
       setTheme(appTheme.value.copyWith(accent: c));
@@ -158,6 +220,76 @@ class AppThemeController {
     await prefs.setStringList(
       _customColorsKey,
       list.map((e) => e.toARGB32().toString()).toList(),
+    );
+  }
+}
+
+/// Android window control for translucent mode: shows the real phone
+/// wallpaper behind the app and (API 31+) frosts it with blur-behind.
+/// No-op on web/other platforms, where a simulated backdrop is drawn.
+class TranslucentWindow {
+  static const _channel = MethodChannel('metic/translucent_window');
+
+  static void apply(AppTheme theme) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    _channel.invokeMethod<void>('apply', {
+      'enabled': theme.translucent,
+      'blur': theme.backdropBlur,
+    }).catchError((_) {});
+  }
+}
+
+/// Full-screen translucent backdrop: blur + tint over the wallpaper.
+/// At panel opacity 0 the tint alpha is exactly 0 — wallpaper only.
+/// On web there is no phone wallpaper, so a simulated gradient backdrop
+/// is drawn and the sliders work over it.
+class TranslucentBackdrop extends StatelessWidget {
+  final AppTheme theme;
+  final Widget child;
+  const TranslucentBackdrop(
+      {super.key, required this.theme, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!theme.translucent) return child;
+    final tint = ColoredBox(
+      key: const ValueKey('translucent-tint'),
+      color: theme.background
+          .withValues(alpha: theme.panelOpacity * 0.55),
+    );
+    return Stack(
+      children: [
+        if (kIsWeb)
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    theme.background,
+                    Color.alphaBlend(
+                        theme.accent.withValues(alpha: 0.35),
+                        theme.background),
+                    theme.background,
+                  ],
+                ),
+              ),
+            ),
+          ),
+        Positioned.fill(
+          child: theme.backdropBlur > 0
+              ? BackdropFilter(
+                  filter: ImageFilter.blur(
+                    sigmaX: theme.backdropBlur,
+                    sigmaY: theme.backdropBlur,
+                  ),
+                  child: tint,
+                )
+              : tint,
+        ),
+        child,
+      ],
     );
   }
 }
@@ -445,9 +577,12 @@ class AcrylicCalculatorApp extends StatelessWidget {
         return MaterialApp(
           debugShowCheckedModeBanner: false,
           title: 'LOGIC',
+          color: Colors.transparent,
+          builder: (context, child) =>
+              TranslucentBackdrop(theme: t, child: child!),
           theme: ThemeData(
             brightness: t.isLight ? Brightness.light : Brightness.dark,
-            scaffoldBackgroundColor: t.background,
+            scaffoldBackgroundColor: t.scaffoldBackground,
             colorScheme: ColorScheme.fromSeed(
               seedColor: t.visibleAccent,
               brightness: t.isLight ? Brightness.light : Brightness.dark,
@@ -577,15 +712,16 @@ class _SplashScreenState extends State<SplashScreen>
     final t = appTheme.value;
     final fg = t.foreground;
     return Scaffold(
-      backgroundColor: t.background,
+      backgroundColor: t.scaffoldBackground,
       body: Stack(
         children: [
-          _DynamicFluidBackground(
-            controller: _bgController,
-            theme: t,
-            lowPower: !_animateBackground,
-            animate: _animateBackground,
-          ),
+          if (!t.translucent)
+            _DynamicFluidBackground(
+              controller: _bgController,
+              theme: t,
+              lowPower: !_animateBackground,
+              animate: _animateBackground,
+            ),
           Center(
             child: AnimatedBuilder(
               animation: _animController,
@@ -1349,16 +1485,18 @@ class _CalculatorScreenState extends State<CalculatorScreen>
       _theme.isLight ? SystemUiOverlayStyle.dark : SystemUiOverlayStyle.light,
     );
     return Scaffold(
-      backgroundColor: _theme.background,
+      backgroundColor: _theme.scaffoldBackground,
       body: Stack(
         children: [
-          // Dynamic fluid background (tinted from the chosen theme)
-          _DynamicFluidBackground(
-            controller: _bgController,
-            theme: _theme,
-            lowPower: isMobile,
-            animate: _animateBackground,
-          ),
+          // Dynamic fluid background (tinted from the chosen theme).
+          // In translucent mode the wallpaper/backdrop shows instead.
+          if (!_theme.translucent)
+            _DynamicFluidBackground(
+              controller: _bgController,
+              theme: _theme,
+              lowPower: isMobile,
+              animate: _animateBackground,
+            ),
 
           // Acrylic panel (fullscreen edge-to-edge or centered card)
           if (_isFullscreen)
@@ -1375,7 +1513,11 @@ class _CalculatorScreenState extends State<CalculatorScreen>
 
   Widget _buildFullscreenLayout({required bool isMobile}) {
     final panel = Container(
-      color: _fg.withValues(alpha: 0.08),
+      // Glass panel: fill alpha is exactly the panel opacity in
+      // translucent mode (0 = no fill, wallpaper only).
+      color: _theme.translucent
+          ? _theme.background.withValues(alpha: _theme.panelOpacity)
+          : _fg.withValues(alpha: 0.08),
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
@@ -1449,12 +1591,17 @@ class _CalculatorScreenState extends State<CalculatorScreen>
           child: ClipRRect(
             borderRadius: BorderRadius.circular(36),
             child: _optionalBackdropBlur(
-              isMobile: isMobile,
-              sigma: 24,
+              isMobile: isMobile && !_theme.translucent,
+              sigma: _theme.translucent ? _theme.backdropBlur : 24,
               child: Container(
                 padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),
                 decoration: BoxDecoration(
-                  color: _fg.withValues(alpha: 0.12),
+                  // Fill alpha is exactly the panel opacity in translucent
+                  // mode; the hairline border stays at opacity 0.
+                  color: _theme.translucent
+                      ? _theme.background
+                          .withValues(alpha: _theme.panelOpacity)
+                      : _fg.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(36),
                   border: Border.all(
                     color: _fg.withValues(alpha: 0.22),
@@ -3669,14 +3816,16 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                   const BorderRadius.vertical(top: Radius.circular(28)),
               child: _mobileAwareBackdropBlur(
                 context,
-                sigma: 24,
+                sigma: t.translucent ? t.backdropBlur : 24,
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 300),
                   decoration: BoxDecoration(
-                    color: Color.alphaBlend(
-                      fg.withValues(alpha: 0.06),
-                      t.background,
-                    ).withValues(alpha: 0.86),
+                    color: t.translucent
+                        ? t.background.withValues(alpha: t.panelOpacity)
+                        : Color.alphaBlend(
+                            fg.withValues(alpha: 0.06),
+                            t.background,
+                          ).withValues(alpha: 0.86),
                     borderRadius:
                         const BorderRadius.vertical(top: Radius.circular(28)),
                     border: Border.all(
@@ -3771,7 +3920,7 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                               onTap: () {
                                 HapticFeedback.selectionClick();
                                 AppThemeController.setTheme(
-                                  AppTheme(
+                                  t.copyWith(
                                       accent: p.accent,
                                       background: p.background),
                                 );
@@ -3813,6 +3962,60 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                           height: 1.4,
                         ),
                       ),
+                      const SizedBox(height: 20),
+
+                      // ───────── Translucent background ─────────
+                      _buildToggleTile(
+                        t: t,
+                        title: 'Translucent background',
+                        subtitle:
+                            'Frosted panels over your wallpaper. Opacity 0% shows your wallpaper with no panel fill.',
+                        value: t.translucent,
+                        icon: Icons.wallpaper_rounded,
+                        onChanged: (v) {
+                          HapticFeedback.lightImpact();
+                          AppThemeController.setTranslucent(v);
+                        },
+                      ),
+                      if (t.translucent) ...[
+                        const SizedBox(height: 16),
+                        _label(
+                            'Panel opacity  ${(t.panelOpacity * 100).round()}%',
+                            fg),
+                        Slider(
+                          key: const ValueKey('panel-opacity-slider'),
+                          value: t.panelOpacity,
+                          min: 0,
+                          max: 1,
+                          divisions: 100,
+                          label: '${(t.panelOpacity * 100).round()}%',
+                          activeColor: t.visibleAccent,
+                          onChanged: (v) =>
+                              AppThemeController.setPanelOpacity(v),
+                        ),
+                        _label('Blur  ${t.backdropBlur.round()}', fg),
+                        Slider(
+                          key: const ValueKey('backdrop-blur-slider'),
+                          value: t.backdropBlur,
+                          min: 0,
+                          max: 40,
+                          divisions: 40,
+                          label: t.backdropBlur.round().toString(),
+                          activeColor: t.visibleAccent,
+                          onChanged: (v) =>
+                              AppThemeController.setBackdropBlur(v),
+                        ),
+                        Text(
+                          kIsWeb
+                              ? 'Web preview: simulated backdrop. On Android, opacity 0% shows your real wallpaper; blur frosts it.'
+                              : 'Opacity 0% shows your wallpaper with no panel fill. Blur frosts what is behind the panels.',
+                          style: TextStyle(
+                            color: fg.withValues(alpha: 0.4),
+                            fontSize: 11.5,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
                       _divider(fg),
 
                       // ───────── Number Formatting ─────────
