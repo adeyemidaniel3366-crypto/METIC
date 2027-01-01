@@ -5,6 +5,15 @@
 # from Actions -> "Build APK release" -> Run workflow with tag v1.1.0.
 # After that it also runs automatically whenever a release is published.
 #
+# Which code is built:
+# - workflow_dispatch builds the `ref` input (default: main) and attaches
+#   the APK to the release named by `tag`. This exists because the v1.1.0
+#   tag predates the Gradle 9 upgrade on main, so building the tag itself
+#   fails; main still carries version 1.1.0+2, so the APK matches v1.1.0.
+#   A version check below fails the run if pubspec.yaml's version does not
+#   match the tag, so a later main can never silently ship as an old tag.
+# - release: published builds that release's tag, as usual.
+#
 # Signing caveat: android/app/build.gradle.kts currently signs the release
 # build type with the debug keys, so the APK is installable by sideloading
 # but is not Play Store ready, and updates must keep the same signing key
@@ -16,9 +25,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach the APK to"
+        description: "Release tag to attach the APK to"
         required: true
         default: "v1.1.0"
+        type: string
+      ref:
+        description: "Branch, tag or SHA to build (default main; use the tag itself once it contains the Gradle 9 upgrade)"
+        required: false
+        default: "main"
         type: string
   release:
     types: [published]
@@ -35,18 +49,32 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      BUILD_REF: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.ref || 'main' }}
     steps:
-      - name: Validate tag
+      - name: Validate tag and ref
         run: |
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
             echo "::error::Tag '$TAG' does not look like a version tag (expected e.g. v1.1.0)"
             exit 1
           fi
-          echo "Building METIC $TAG"
+          if [ -z "$BUILD_REF" ]; then
+            echo "::error::Build ref is empty"
+            exit 1
+          fi
+          echo "Building METIC $TAG from ref $BUILD_REF"
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.BUILD_REF }}
+
+      - name: Check pubspec version matches tag
+        run: |
+          version="$(grep -E '^version:' pubspec.yaml | head -1 | awk '{print $2}' | cut -d+ -f1)"
+          echo "pubspec.yaml version: $version (tag: $TAG)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::pubspec.yaml version $version does not match release tag $TAG; refusing to attach this build to that release"
+            exit 1
+          fi
 
       - uses: actions/setup-java@v4
         with:
